@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from enum import IntEnum
+from typing import Literal
 
 from _communication.fanuc_ucl.py_src.fanuc_ucl._common import JointFormat, JointTemplate
 from typing_extensions import Self
@@ -221,8 +222,22 @@ class StreamMotionDriver:
         ``fanuc_ucl.apply_process_options``.
         """
     def disconnect(self) -> None: ...
-    def start(self, timeout_secs: float = 2.0): ...
+    def start(
+        self,
+        timeout_secs: float = 2.0,
+        packet_type: Literal[0, 100, 200] = 0,
+        option: int = 0,
+    ):
+        """Sends the start packet of type ``packet_type`` and waits for the
+        controller's version response. Type 100 also suppresses the
+        controller's jerk-limit alarms and carries ``option``, whose low byte
+        sets the first-segment flag; type 200 also suppresses the jerk-limit
+        alarms, commands J3 relative to J2 where the axis configuration allows
+        it, and locks the I/O layout until ``stop``."""
     def stop(self) -> None: ...
+    def abort(self) -> None:
+        """Sends an abort packet (type -1) straight away, outside the status
+        exchange."""
     def is_connected(self) -> bool: ...
     def tuning_report(self) -> TuningReportDict | None:
         """What the connection's thread and socket options did, or ``None``

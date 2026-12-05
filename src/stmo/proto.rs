@@ -623,6 +623,71 @@ impl Packet for StartPacket {
     const PACKET_TYPE: u32 = 0;
 }
 
+/// Start type 100. Starts the stream like [`StartPacket`], and also:
+/// - stops the controller posting jerk-limit alarms for the stream, until a
+///   [`StopPacket`] (a later plain start does not clear it);
+/// - stores the low byte of `option` as the interpolator's first-segment flag;
+///   with it at 1 the first segment holds its target for two interpolation
+///   ticks before stopping.
+#[cfg_attr(feature = "valuable", derive(valuable::Valuable))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode, Serialize)]
+#[repr(C)]
+pub struct StartOptionPacket {
+    pub option: u32,
+}
+
+impl Packet for StartOptionPacket {
+    const PACKET_TYPE: u32 = 100;
+}
+
+/// Start type 200. Starts the stream like [`StartPacket`], and also:
+/// - stops the controller posting jerk-limit alarms for the stream;
+/// - switches the interpolator to commanding J3 relative to J2, when the
+///   group's axis configuration supports it;
+/// - locks the I/O layout: the controller refuses a new one until a
+///   [`StopPacket`].
+#[cfg_attr(feature = "valuable", derive(valuable::Valuable))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode, Serialize)]
+pub struct StartAxisPacket {}
+
+impl Packet for StartAxisPacket {
+    const PACKET_TYPE: u32 = 200;
+}
+
+/// Packet type -1. Sets the controller's abort flag for the stream, the same
+/// flag its status sender sets after each status it transmits; the controller
+/// posts the next status record only while that flag is set.
+#[cfg_attr(feature = "valuable", derive(valuable::Valuable))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode, Serialize)]
+pub struct AbortPacket {}
+
+impl Packet for AbortPacket {
+    const PACKET_TYPE: u32 = -1i32 as u32;
+}
+
+/// Which start packet begins the stream.
+#[cfg_attr(feature = "valuable", derive(valuable::Valuable))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize)]
+pub enum StartMode {
+    /// Type 0, [`StartPacket`].
+    #[default]
+    Standard,
+    /// Type 100, [`StartOptionPacket`].
+    Option(u32),
+    /// Type 200, [`StartAxisPacket`].
+    Axis,
+}
+
+impl StartMode {
+    pub fn packet(self) -> TxPackets {
+        match self {
+            StartMode::Standard => TxPackets::Start(StartPacket {}),
+            StartMode::Option(option) => TxPackets::StartOption(StartOptionPacket { option }),
+            StartMode::Axis => TxPackets::StartAxis(StartAxisPacket {}),
+        }
+    }
+}
+
 #[cfg_attr(feature = "valuable", derive(valuable::Valuable))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Encode, Decode, Serialize)]
 pub struct CommandPositionRequestPacket {}
@@ -726,6 +791,9 @@ pub enum TxPackets {
     MotionCommand(MotionCommandPacket),
     Stop(StopPacket),
     Start(StartPacket),
+    StartOption(StartOptionPacket),
+    StartAxis(StartAxisPacket),
+    Abort(AbortPacket),
     CommandPositionRequest(CommandPositionRequestPacket),
     ThresholdTableRequest(ThresholdTableRequestPacket),
     VersionNumberRequest(VersionNumberRequestPacket),
@@ -743,6 +811,9 @@ impl TxPackets {
             }
             TxPackets::Stop(_) => StopPacket::PACKET_TYPE,
             TxPackets::Start(_) => StartPacket::PACKET_TYPE,
+            TxPackets::StartOption(_) => StartOptionPacket::PACKET_TYPE,
+            TxPackets::StartAxis(_) => StartAxisPacket::PACKET_TYPE,
+            TxPackets::Abort(_) => AbortPacket::PACKET_TYPE,
             TxPackets::CommandPositionRequest(_) => CommandPositionRequestPacket::PACKET_TYPE,
             TxPackets::ThresholdTableRequest(_) => ThresholdTableRequestPacket::PACKET_TYPE,
             TxPackets::VersionNumberRequest(_) => VersionNumberRequestPacket::PACKET_TYPE,
@@ -764,6 +835,9 @@ impl TxPackets {
             }
             TxPackets::Stop(ref pkt) => bincode::encode_into_slice(pkt, data_buf, cfg)?,
             TxPackets::Start(ref pkt) => bincode::encode_into_slice(pkt, data_buf, cfg)?,
+            TxPackets::StartOption(ref pkt) => bincode::encode_into_slice(pkt, data_buf, cfg)?,
+            TxPackets::StartAxis(ref pkt) => bincode::encode_into_slice(pkt, data_buf, cfg)?,
+            TxPackets::Abort(ref pkt) => bincode::encode_into_slice(pkt, data_buf, cfg)?,
             TxPackets::CommandPositionRequest(ref pkt) => {
                 bincode::encode_into_slice(pkt, data_buf, cfg)?
             }
@@ -955,6 +1029,12 @@ impl TxPackets {
         match packet_type {
             StartPacket::PACKET_TYPE => Some(TxPackets::Start(StartPacket {})),
             StopPacket::PACKET_TYPE => Some(TxPackets::Stop(StopPacket {})),
+            StartOptionPacket::PACKET_TYPE => {
+                let (pkt, _) = bincode::decode_from_slice(data_buf, cfg).ok()?;
+                Some(TxPackets::StartOption(pkt))
+            }
+            StartAxisPacket::PACKET_TYPE => Some(TxPackets::StartAxis(StartAxisPacket {})),
+            AbortPacket::PACKET_TYPE => Some(TxPackets::Abort(AbortPacket {})),
             VersionNumberRequestPacket::PACKET_TYPE => Some(TxPackets::VersionNumberRequest(
                 VersionNumberRequestPacket {},
             )),
@@ -1518,6 +1598,8 @@ mod device_roundtrip_tests {
         let mut b = [0u8; 512];
         for (encode, expect) in [
             (TxPackets::Start(StartPacket {}), "start"),
+            (TxPackets::StartAxis(StartAxisPacket {}), "start_axis"),
+            (TxPackets::Abort(AbortPacket {}), "abort"),
             (TxPackets::Stop(StopPacket {}), "stop"),
             (
                 TxPackets::VersionNumberRequest(VersionNumberRequestPacket {}),
@@ -1529,11 +1611,49 @@ mod device_roundtrip_tests {
             let ok = matches!(
                 (expect, decoded),
                 ("start", TxPackets::Start(_))
+                    | ("start_axis", TxPackets::StartAxis(_))
+                    | ("abort", TxPackets::Abort(_))
                     | ("stop", TxPackets::Stop(_))
                     | ("version", TxPackets::VersionNumberRequest(_))
             );
             assert!(ok, "decode mismatch for {expect}");
         }
+    }
+
+    #[test]
+    fn start_variants_and_abort_encode_their_wire_types() {
+        let mut b = [0u8; 512];
+        for (mode, wire_type, len) in [
+            (StartMode::Standard, 0u32, 8),
+            (StartMode::Option(1), 100, 12),
+            (StartMode::Axis, 200, 8),
+        ] {
+            let n = mode.packet().encode_into(3, &mut b).unwrap();
+            assert_eq!(n, len);
+            assert_eq!(&b[0..4], &wire_type.to_be_bytes());
+            assert_eq!(&b[4..8], &3u32.to_be_bytes());
+        }
+
+        let n = TxPackets::Abort(AbortPacket {})
+            .encode_into(3, &mut b)
+            .unwrap();
+        assert_eq!(&b[..n], &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn device_decodes_start_option_payload() {
+        let mut b = [0u8; 512];
+        let n = TxPackets::StartOption(StartOptionPacket {
+            option: 0x0102_0304,
+        })
+        .encode_into(3, &mut b)
+        .unwrap();
+        assert_eq!(&b[8..n], &[1, 2, 3, 4]);
+        let Some(TxPackets::StartOption(pkt)) = TxPackets::decode_from(&b[..n]) else {
+            panic!("start option did not decode");
+        };
+        assert_eq!(pkt.option, 0x0102_0304);
+        assert!(TxPackets::decode_from(&b[..n - 1]).is_none());
     }
 
     #[test]

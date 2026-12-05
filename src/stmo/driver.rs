@@ -28,8 +28,8 @@ use crate::{
         JointMovementLimit,
         buffer::{ControllerBuffer, SeqVerdict},
         proto::{
-            CommandPositionRequestPacket, CommandPositionResponsePacket, IoType,
-            MotionCommandPacket, RobotStatusPacket, RxPackets, StartPacket, StopPacket,
+            AbortPacket, CommandPositionRequestPacket, CommandPositionResponsePacket, IoType,
+            MotionCommandPacket, RobotStatusPacket, RxPackets, StartMode, StopPacket,
             ThresholdTableRequestPacket, TxPackets, VersionNumberRequestPacket,
         },
         stmo_handle::StmoHandle,
@@ -70,17 +70,17 @@ pub type StmoTelemetry = Arc<dyn TelemetrySink<TxPackets, RxPackets>>;
 /// unreachable route, a bad argument — either means the peer already saw
 /// something or that retrying cannot help.
 fn is_transient_send_error(e: &io::Error) -> bool {
-    if matches!(
+    let by_kind = matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
-    if let Some(raw) = e.raw_os_error() {
-        return raw == libc::ENOBUFS || raw == libc::ENOMEM;
-    }
-    false
+    let by_errno = e
+        .raw_os_error()
+        .is_some_and(|raw| raw == libc::ENOBUFS || raw == libc::ENOMEM);
+    #[cfg(not(unix))]
+    let by_errno = false;
+    by_kind || by_errno
 }
 
 /// Scratch buffers for one I/O thread. Held outside the context so the receive
@@ -144,7 +144,8 @@ const DRIVER: &str = "stmo";
 type HoldReadIo = (IoType, u16, u16);
 
 enum ToThreadMessage {
-    Start(StartPacket),
+    Start(StartMode),
+    Abort,
     ThresholdTableRequest(ThresholdTableRequestPacket),
     /// A change to how statuses are answered, stamped with the instant the
     /// caller made it.
@@ -904,12 +905,12 @@ impl StreamMotionContext {
     fn drain_driver(&mut self, io: &mut IoBufs) {
         while let Ok(tx) = self.from_driver.try_recv() {
             match tx {
-                ToThreadMessage::Start(pkt) => {
+                ToThreadMessage::Start(mode) => {
                     self.stop_sent = false;
                     self.stopping = false;
                     self.send_retrying(
                         "start",
-                        TxPackets::Start(pkt),
+                        mode.packet(),
                         io,
                         Self::CONTROL_SEND_TIMEOUT,
                         Some(3),
@@ -917,6 +918,15 @@ impl StreamMotionContext {
                     self.send_retrying(
                         "version_number_request",
                         TxPackets::VersionNumberRequest(VersionNumberRequestPacket {}),
+                        io,
+                        Self::CONTROL_SEND_TIMEOUT,
+                        Some(3),
+                    );
+                }
+                ToThreadMessage::Abort => {
+                    self.send_retrying(
+                        "abort",
+                        TxPackets::Abort(AbortPacket {}),
                         io,
                         Self::CONTROL_SEND_TIMEOUT,
                         Some(3),
@@ -1655,6 +1665,12 @@ impl StreamMotionDriver {
         self.refresh();
     }
 
+    /// Sends an abort packet ([`AbortPacket`]) straight away, outside the status exchange.
+    pub fn abort(&mut self) {
+        self.send_packet(ToThreadMessage::Abort);
+        self.refresh();
+    }
+
     /// What the current connection's thread and socket options did, or `None`
     /// while disconnected.
     #[cfg(off)]
@@ -1720,15 +1736,23 @@ impl StreamMotionDriver {
 }
 
 impl StreamMotionDriver {
-    /// Sends the start packet and waits for the controller's version response.
+    /// Sends the standard start packet and waits for the controller's version response.
     ///
     /// # Errors
     /// [`StreamMotionError::NotConnected`] if [`connect`](Self::connect) has not succeeded;
     /// [`StreamMotionError::Timeout`] if no version response arrives within `timeout_secs`.
     pub fn start(&mut self, timeout_secs: f32) -> DriverResult<()> {
+        self.start_with(StartMode::Standard, timeout_secs)
+    }
+
+    /// Like [`start`](Self::start), beginning the stream with the start packet `mode` selects.
+    ///
+    /// # Errors
+    /// As [`start`](Self::start).
+    pub fn start_with(&mut self, mode: StartMode, timeout_secs: f32) -> DriverResult<()> {
         let timeout = Duration::from_secs_f32(timeout_secs);
         if let Some(conn) = &self.connection {
-            self.send_packet(ToThreadMessage::Start(StartPacket {}));
+            self.send_packet(ToThreadMessage::Start(mode));
             let start_time = Instant::now();
             let end_time = start_time + timeout;
             let mut started = false;
@@ -2144,11 +2168,28 @@ pub mod py {
             self.connect(&thread.unwrap_or_default(), &socket.unwrap_or_default())
         }
 
-        /// Sends the start packet and waits for the controller's version
-        /// response; see [`StreamMotionDriver::start`].
-        #[pyo3(name = "start", signature = (timeout_secs = 2.0))]
-        pub fn py_start(&mut self, py: Python<'_>, timeout_secs: f32) -> PyResult<()> {
-            py.detach(|| self.start(timeout_secs))
+        /// Sends the start packet of type `packet_type` (0, 100 or 200; `option`
+        /// is the payload of type 100) and waits for the controller's version
+        /// response; see [`StreamMotionDriver::start_with`].
+        #[pyo3(name = "start", signature = (timeout_secs = 2.0, packet_type = 0, option = 0))]
+        pub fn py_start(
+            &mut self,
+            py: Python<'_>,
+            timeout_secs: f32,
+            packet_type: u32,
+            option: u32,
+        ) -> PyResult<()> {
+            let mode = match packet_type {
+                0 => StartMode::Standard,
+                100 => StartMode::Option(option),
+                200 => StartMode::Axis,
+                other => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "start packet_type must be 0, 100 or 200, got {other}"
+                    )));
+                }
+            };
+            py.detach(|| self.start_with(mode, timeout_secs))
         }
 
         /// Stops the stream and joins the I/O thread; see
