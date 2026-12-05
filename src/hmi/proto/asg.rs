@@ -678,8 +678,8 @@ pub mod position_struct {
             let mut offset = 0;
             offset += self.uf.pack(&mut dst[offset..]);
             offset += self.ut.pack(&mut dst[offset..]);
-            for i in 0..3 {
-                offset += self.reserved[i].pack(&mut dst[offset..]);
+            for r in &self.reserved {
+                offset += r.pack(&mut dst[offset..]);
             }
             offset
         }
