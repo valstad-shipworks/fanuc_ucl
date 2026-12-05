@@ -223,7 +223,10 @@ class StreamMotionDriver:
         """
     def disconnect(self) -> None: ...
     def start(
-        self, timeout_secs: float = 2.0, packet_type: Literal[0, 100, 200] = 0, option: int = 0
+        self,
+        timeout_secs: float = 2.0,
+        packet_type: Literal[0, 100, 200] = 0,
+        option: int = 0,
     ):
         """Sends the start packet of type ``packet_type`` and waits for the
         controller's version response. Type 100 also suppresses the
