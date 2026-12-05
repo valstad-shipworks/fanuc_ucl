@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Stream Motion packets for the controller's alternate start types and its
+  abort type: `StartOptionPacket` (100, carries an `option` word),
+  `StartAxisPacket` (200) and `AbortPacket` (-1), with `TxPackets` variants
+  for each.
+- `StartMode` and `StreamMotionDriver::start_with` pick which start packet
+  begins the stream; `start` still sends type 0. In Python, `start` takes
+  `packet_type` (0, 100 or 200) and `option`.
+- `StreamMotionDriver::abort` sends an abort packet straight away.
+
 ## 2.2.0 — 2026-11-06
 
 Lets a Stream Motion stream be stopped from any thread, and makes a stop
