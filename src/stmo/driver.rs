@@ -70,17 +70,17 @@ pub type StmoTelemetry = Arc<dyn TelemetrySink<TxPackets, RxPackets>>;
 /// unreachable route, a bad argument — either means the peer already saw
 /// something or that retrying cannot help.
 fn is_transient_send_error(e: &io::Error) -> bool {
-    if matches!(
+    let by_kind = matches!(
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
-    if let Some(raw) = e.raw_os_error() {
-        return raw == libc::ENOBUFS || raw == libc::ENOMEM;
-    }
-    false
+    let by_errno = e
+        .raw_os_error()
+        .is_some_and(|raw| raw == libc::ENOBUFS || raw == libc::ENOMEM);
+    #[cfg(not(unix))]
+    let by_errno = false;
+    by_kind || by_errno
 }
 
 /// Scratch buffers for one I/O thread. Held outside the context so the receive
